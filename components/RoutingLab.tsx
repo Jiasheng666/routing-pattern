@@ -13,6 +13,7 @@ import {
 import type { Architecture, RunResult, RuntimeMode, StatusResponse, TraceStep } from "@/lib/types";
 
 const HISTORY_KEY = "routing-pattern-history-v1";
+const CUSTOM_KEY_STORAGE = "routing-pattern-custom-deepseek-key";
 
 type FlowNode = { id: string; role: string; name: string; tone?: "booker" | "info" | "unclear" };
 type FlowRow = { kind: "sequence" | "choice"; nodes: FlowNode[] };
@@ -91,6 +92,8 @@ export function RoutingLab() {
   const [query, setQuery] = useState(PRESET_QUERIES[0].text);
   const [mode, setMode] = useState<RuntimeMode>("demo");
   const [statusMeta, setStatusMeta] = useState<StatusResponse | null>(null);
+  const [customKey, setCustomKey] = useState("");
+  const [showCustomKey, setShowCustomKey] = useState(false);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState("");
   const [current, setCurrent] = useState<RunResult | null>(null);
@@ -100,6 +103,12 @@ export function RoutingLab() {
 
   useEffect(() => {
     setHistory(loadHistory());
+    try {
+      const saved = window.sessionStorage.getItem(CUSTOM_KEY_STORAGE);
+      if (saved) setCustomKey(saved);
+    } catch {
+      // sessionStorage may be unavailable; keep the key in memory only.
+    }
     fetch("/api/status")
       .then((res) => res.json())
       .then((data: StatusResponse) => {
@@ -108,6 +117,31 @@ export function RoutingLab() {
       })
       .catch(() => setMode("demo"));
   }, []);
+
+  const customKeyActive = customKey.trim().length > 0;
+
+  function updateCustomKey(next: string) {
+    setCustomKey(next);
+    setError("");
+    try {
+      const trimmed = next.trim();
+      if (trimmed) window.sessionStorage.setItem(CUSTOM_KEY_STORAGE, trimmed);
+      else window.sessionStorage.removeItem(CUSTOM_KEY_STORAGE);
+    } catch {
+      // Ignore storage failures; the in-memory value still works for this page.
+    }
+  }
+
+  function clearCustomKey() {
+    setCustomKey("");
+    setShowCustomKey(false);
+    setError("");
+    try {
+      window.sessionStorage.removeItem(CUSTOM_KEY_STORAGE);
+    } catch {
+      // Ignore storage failures.
+    }
+  }
 
   useEffect(() => {
     if (!playing || !current) return;
@@ -175,9 +209,12 @@ export function RoutingLab() {
     setError("");
     setPlaying(false);
     try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      const trimmedKey = customKey.trim();
+      if (trimmedKey) headers["X-DeepSeek-API-Key"] = trimmedKey;
       const response = await fetch("/api/run", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ architecture, request: trimmed }),
       });
       const data = await response.json();
@@ -230,11 +267,34 @@ export function RoutingLab() {
           </p>
         </div>
         <div className="badges">
-          <div className={`badge ${mode === "live" ? "live" : "demo"}`}>
-            {mode === "live" ? "Live DeepSeek 模式" : "演示模式"}
+          <div className={`badge ${customKeyActive || mode === "live" ? "live" : "demo"}`}>
+            {customKeyActive ? "Live DeepSeek（自定义密钥）" : mode === "live" ? "Live DeepSeek 模式" : "演示模式"}
           </div>
           <div className="badge meta">
             {statusMeta ? `${statusMeta.model} · temperature=${statusMeta.temperature}` : "deepseek-chat · temperature=0"}
+          </div>
+          <div className="key-panel">
+            <label className="field-label" htmlFor="custom-deepseek-key">
+              自定义 DeepSeek API Key
+            </label>
+            <div className="key-row">
+              <input
+                id="custom-deepseek-key"
+                type={showCustomKey ? "text" : "password"}
+                autoComplete="off"
+                spellCheck={false}
+                value={customKey}
+                onChange={(event) => updateCustomKey(event.target.value)}
+                placeholder="sk-..."
+              />
+              <button className="ghost" type="button" onClick={() => setShowCustomKey((value) => !value)}>
+                {showCustomKey ? "隐藏" : "显示"}
+              </button>
+              <button className="ghost" type="button" onClick={clearCustomKey} disabled={!customKey}>
+                清除
+              </button>
+            </div>
+            <p className="hint">仅保存在本标签页会话中，不会写入服务器。填写后即可用自己的密钥实测 LangChain 与 ADK。</p>
           </div>
         </div>
       </header>
@@ -284,6 +344,7 @@ export function RoutingLab() {
               清空
             </button>
           </div>
+          {error ? <div className="error">{error}</div> : null}
           <p className="hint">Ctrl / ⌘ + Enter 也可运行。Handler 与书中一样只做模拟，不会真的订票。</p>
 
           <h2 style={{ marginTop: 18 }}>书中预设与中文示例</h2>
@@ -385,8 +446,6 @@ export function RoutingLab() {
               <p className="empty">运行一条请求后，流程图会按真实轨迹点亮当前节点。</p>
             )}
           </section>
-
-          {error ? <div className="error">{error}</div> : null}
 
           {current && playbackDone ? (
             <section className="panel result">

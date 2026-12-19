@@ -1,4 +1,5 @@
 import { runAdkRouting } from "@/lib/adk-router";
+import { readCustomApiKeyHeader, redactSecrets } from "@/lib/deepseek";
 import { runLangChainRouting } from "@/lib/langchain-router";
 import { allowRequest, clientKey } from "@/lib/rate-limit";
 import type { Architecture } from "@/lib/types";
@@ -48,14 +49,23 @@ export async function POST(request: Request) {
     return Response.json({ error: `请求请控制在 ${MAX_REQUEST_CHARS} 字以内。` }, { status: 400 });
   }
 
+  let customKey: string | undefined;
+  try {
+    customKey = readCustomApiKeyHeader(request);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "自定义 API Key 无效。";
+    return Response.json({ error: message }, { status: 400, headers: { "cache-control": "no-store" } });
+  }
+
   try {
     const result =
       architecture === "langchain"
-        ? await runLangChainRouting(trimmed)
-        : await runAdkRouting(trimmed);
+        ? await runLangChainRouting(trimmed, customKey)
+        : await runAdkRouting(trimmed, customKey);
     return Response.json(result, { headers: { "cache-control": "no-store" } });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "路由执行失败。";
+    const raw = error instanceof Error ? error.message : "路由执行失败。";
+    const message = redactSecrets(raw, [customKey]);
     return Response.json(
       { error: message },
       { status: 502, headers: { "cache-control": "no-store" } },

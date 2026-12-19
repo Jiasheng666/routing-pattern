@@ -26,9 +26,9 @@ function branchNote(raw: string, decision: RouteLabel): string {
   return `默认分支：decision.strip() 为 '${stripped || "(empty)"}'，未精确匹配 booker / info，落入 unclear`;
 }
 
-export async function runLangChainRouting(request: string): Promise<RunResult> {
+export async function runLangChainRouting(request: string, apiKey?: string): Promise<RunResult> {
   const started = nowMs();
-  const mode: RuntimeMode = hasDeepSeekKey() ? "live" : "demo";
+  const mode: RuntimeMode = hasDeepSeekKey(apiKey) ? "live" : "demo";
   const steps: TraceStep[] = [];
   let index = 1;
 
@@ -56,6 +56,7 @@ export async function runLangChainRouting(request: string): Promise<RunResult> {
         { role: "user", content: request },
       ],
       maxTokens: 16,
+      apiKey,
     });
     rawDecision = completion.content;
   } else {

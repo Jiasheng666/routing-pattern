@@ -1,8 +1,46 @@
 const DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 const MODEL = "deepseek-chat";
 
-export function hasDeepSeekKey(): boolean {
-  return Boolean(process.env.DEEPSEEK_API_KEY && process.env.DEEPSEEK_API_KEY.trim());
+const MAX_API_KEY_CHARS = 256;
+
+export function normalizeApiKey(value: string | null | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+export function envDeepSeekKey(): string | undefined {
+  return normalizeApiKey(process.env.DEEPSEEK_API_KEY);
+}
+
+export function resolveDeepSeekKey(override?: string | null): string | undefined {
+  return normalizeApiKey(override) ?? envDeepSeekKey();
+}
+
+export function hasDeepSeekKey(override?: string | null): boolean {
+  return Boolean(resolveDeepSeekKey(override));
+}
+
+export function readCustomApiKeyHeader(request: Request): string | undefined {
+  const raw = request.headers.get("x-deepseek-api-key");
+  if (raw == null) return undefined;
+  const key = raw.trim();
+  if (!key) return undefined;
+  if (key.length > MAX_API_KEY_CHARS) {
+    throw new Error("自定义 API Key 过长。");
+  }
+  if (/[\r\n\0]/.test(key) || /\s/.test(key)) {
+    throw new Error("自定义 API Key 格式无效。");
+  }
+  return key;
+}
+
+export function redactSecrets(text: string, secrets: Array<string | undefined>): string {
+  let current = text;
+  for (const secret of secrets) {
+    if (!secret) continue;
+    current = current.split(secret).join("[redacted]");
+  }
+  return current;
 }
 
 export function deepSeekMeta() {
@@ -47,8 +85,9 @@ export async function chatCompletions(options: {
   messages: ChatMessage[];
   tools?: ChatTool[];
   maxTokens?: number;
+  apiKey?: string;
 }): Promise<ChatCompletionResult> {
-  const apiKey = process.env.DEEPSEEK_API_KEY?.trim();
+  const apiKey = resolveDeepSeekKey(options.apiKey);
   if (!apiKey) {
     throw new Error("DEEPSEEK_API_KEY is not configured");
   }
@@ -75,8 +114,12 @@ export async function chatCompletions(options: {
   });
 
   if (!response.ok) {
-    const detail = (await response.text()).slice(0, 240).replace(apiKey, "[redacted]");
-    throw new Error(`DeepSeek API 返回 ${response.status}${detail ? `：${detail}` : ""}`);
+    // Do not forward provider error bodies: they can echo fragments of the API key.
+    await response.text().catch(() => "");
+    if (response.status === 401 || response.status === 403) {
+      throw new Error("DeepSeek 认证失败，请检查 API Key 是否有效。");
+    }
+    throw new Error(`DeepSeek API 返回 ${response.status}，请稍后重试。`);
   }
 
   const json = (await response.json()) as {

@@ -86,6 +86,7 @@ async function runSpecialistLive(
   request: string,
   steps: TraceStep[],
   indexStart: number,
+  apiKey?: string,
 ): Promise<{ final: string; handler: string; nextIndex: number }> {
   let index = indexStart;
   const tool = agent === "Booker" ? BOOKING_TOOL : INFO_TOOL;
@@ -100,6 +101,7 @@ async function runSpecialistLive(
     ],
     tools: [tool],
     maxTokens: 256,
+    apiKey,
   });
 
   const toolCall = first.toolCalls.find((item) => item.function.name === handlerName) ?? first.toolCalls[0];
@@ -175,6 +177,7 @@ async function runSpecialistLive(
     ],
     tools: [tool],
     maxTokens: 256,
+    apiKey,
   });
   const finalText = second.content || toolOutput;
   steps.push(
@@ -323,8 +326,8 @@ async function runDemoAdk(request: string): Promise<RunResult> {
   };
 }
 
-export async function runAdkRouting(request: string): Promise<RunResult> {
-  if (!hasDeepSeekKey()) {
+export async function runAdkRouting(request: string, apiKey?: string): Promise<RunResult> {
+  if (!hasDeepSeekKey(apiKey)) {
     return runDemoAdk(request);
   }
 
@@ -355,6 +358,7 @@ export async function runAdkRouting(request: string): Promise<RunResult> {
     ],
     tools: [TRANSFER_TOOL],
     maxTokens: 256,
+    apiKey,
   });
   const transfer = coordinator.toolCalls.find((item) => item.function.name === "transfer_to_agent");
   const args = transfer ? parseToolArgs(transfer.function.arguments) : {};
@@ -422,7 +426,7 @@ export async function runAdkRouting(request: string): Promise<RunResult> {
     }),
   );
 
-  const specialist = await runSpecialistLive(agent, request, steps, index);
+  const specialist = await runSpecialistLive(agent, request, steps, index, apiKey);
   return {
     id: crypto.randomUUID(),
     architecture: "adk",
