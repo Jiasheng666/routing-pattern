@@ -1,0 +1,499 @@
+"use client";
+
+import { useEffect, useMemo, useState } from "react";
+import {
+  ADK_BOOKER_DESCRIPTION,
+  ADK_COORDINATOR_INSTRUCTION,
+  ADK_INFO_DESCRIPTION,
+  BOOKING_HANDLER_DOC_ADK,
+  INFO_HANDLER_DOC_ADK,
+  LANGCHAIN_ROUTER_SYSTEM,
+  PRESET_QUERIES,
+} from "@/lib/prompts";
+import type { Architecture, RunResult, RuntimeMode, StatusResponse, TraceStep } from "@/lib/types";
+
+const HISTORY_KEY = "routing-pattern-history-v1";
+
+type FlowNode = { id: string; role: string; name: string; tone?: "booker" | "info" | "unclear" };
+type FlowRow = { kind: "sequence" | "choice"; nodes: FlowNode[] };
+
+const LANGCHAIN_ROWS: FlowRow[] = [
+  {
+    kind: "sequence",
+    nodes: [
+      { id: "user", role: "输入", name: "用户请求" },
+      { id: "router", role: "LLM", name: "Coordinator 分类" },
+      { id: "decision", role: "输出", name: "booker / info / unclear" },
+      { id: "branch", role: "控制流", name: "RunnableBranch" },
+    ],
+  },
+  {
+    kind: "choice",
+    nodes: [
+      { id: "booker", role: "分支", name: "booker", tone: "booker" },
+      { id: "info", role: "分支", name: "info", tone: "info" },
+      { id: "unclear", role: "分支", name: "unclear", tone: "unclear" },
+    ],
+  },
+  {
+    kind: "sequence",
+    nodes: [
+      { id: "handler", role: "处理函数", name: "booking / info / unclear handler" },
+      { id: "final", role: "输出", name: "最终结果" },
+    ],
+  },
+];
+
+const ADK_ROWS: FlowRow[] = [
+  {
+    kind: "sequence",
+    nodes: [
+      { id: "user", role: "输入", name: "用户请求" },
+      { id: "coordinator", role: "父 Agent", name: "Coordinator" },
+      { id: "transfer", role: "工具", name: "transfer_to_agent" },
+    ],
+  },
+  {
+    kind: "choice",
+    nodes: [
+      { id: "booker", role: "子 Agent", name: "Booker", tone: "booker" },
+      { id: "info", role: "子 Agent", name: "Info", tone: "info" },
+    ],
+  },
+  {
+    kind: "sequence",
+    nodes: [
+      { id: "tool", role: "工具调用", name: "booking_handler / info_handler" },
+      { id: "tool_result", role: "工具返回", name: "模拟执行结果" },
+      { id: "final", role: "输出", name: "最终回复" },
+    ],
+  },
+];
+
+function loadHistory(): RunResult[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as RunResult[];
+    return Array.isArray(parsed) ? parsed.slice(0, 20) : [];
+  } catch {
+    return [];
+  }
+}
+
+function architectureLabel(architecture: Architecture) {
+  return architecture === "langchain" ? "LangChain" : "Google ADK";
+}
+
+export function RoutingLab() {
+  const [architecture, setArchitecture] = useState<Architecture>("langchain");
+  const [query, setQuery] = useState(PRESET_QUERIES[0].text);
+  const [mode, setMode] = useState<RuntimeMode>("demo");
+  const [statusMeta, setStatusMeta] = useState<StatusResponse | null>(null);
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState("");
+  const [current, setCurrent] = useState<RunResult | null>(null);
+  const [history, setHistory] = useState<RunResult[]>([]);
+  const [stepIndex, setStepIndex] = useState(0);
+  const [playing, setPlaying] = useState(false);
+
+  useEffect(() => {
+    setHistory(loadHistory());
+    fetch("/api/status")
+      .then((res) => res.json())
+      .then((data: StatusResponse) => {
+        setMode(data.mode);
+        setStatusMeta(data);
+      })
+      .catch(() => setMode("demo"));
+  }, []);
+
+  useEffect(() => {
+    if (!playing || !current) return;
+    if (stepIndex >= current.steps.length - 1) {
+      setPlaying(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setStepIndex((value) => value + 1), 850);
+    return () => window.clearTimeout(timer);
+  }, [playing, stepIndex, current]);
+
+  const visibleSteps = current ? current.steps.slice(0, stepIndex + 1) : [];
+  const activeStep: TraceStep | undefined = current?.steps[stepIndex];
+  const visitedNodes = new Set(visibleSteps.flatMap((step) => step.nodeIds));
+  const currentNodes = new Set(activeStep?.nodeIds ?? []);
+  const diagramArchitecture = current?.architecture ?? architecture;
+  const rows = (diagramArchitecture === "langchain" ? LANGCHAIN_ROWS : ADK_ROWS).map((row) => ({
+    ...row,
+    nodes: row.nodes.map((node) => {
+      if (!current) return node;
+      if (node.id === "handler") return { ...node, name: current.handler };
+      if (node.id === "tool") return { ...node, name: current.handler === "none" ? node.name : current.handler };
+      if (node.id === "decision" && current.rawDecision) return { ...node, name: current.decision };
+      return node;
+    }),
+  }));
+  const playbackDone = Boolean(current && stepIndex >= current.steps.length - 1);
+
+  const promptBlocks = useMemo(() => {
+    if (architecture === "langchain") {
+      return [
+        { title: "Coordinator 路由系统提示词（书中原文）", body: LANGCHAIN_ROUTER_SYSTEM },
+        {
+          title: "三个模拟 Handler",
+          body:
+            "booking_handler → Booking Handler processed request: '{request}'. Result: Simulated booking action.\n" +
+            "info_handler → Info Handler processed request: '{request}'. Result: Simulated information retrieval.\n" +
+            "unclear_handler → Coordinator could not delegate request: '{request}'. Please clarify.",
+        },
+        {
+          title: "为什么 “Tell me about quantum physics.” 会走到 info",
+          body:
+            "提示词把“航班/酒店预订”分给 booker，把“其他一般信息问题”分给 info，只有不清楚或不属于这两类时才输出 unclear。量子物理是一般知识问题，因此按提示词应路由到 info。书中示例脚本把它标成 unclear，是讲解口径与提示词之间的差异，适合课堂上对照。",
+        },
+      ];
+    }
+    return [
+      { title: "Coordinator instruction（书中原文）", body: ADK_COORDINATOR_INSTRUCTION },
+      { title: "Booker description", body: ADK_BOOKER_DESCRIPTION },
+      { title: "Info description", body: ADK_INFO_DESCRIPTION },
+      { title: "booking_handler 工具说明", body: BOOKING_HANDLER_DOC_ADK },
+      { title: "info_handler 工具说明", body: INFO_HANDLER_DOC_ADK },
+      {
+        title: "ADK 与 LangChain 的差别",
+        body:
+          "ADK 示例没有 unclear 子 Agent。Coordinator 的任务是分析请求并转交给 Booker 或 Info，然后由子 Agent 调用对应工具。模糊请求在这一架构里通常仍会被转交，而不会进入 LangChain 的 unclear_handler。",
+      },
+    ];
+  }, [architecture]);
+
+  async function runQuery(text = query) {
+    const trimmed = text.trim();
+    if (!trimmed || running) return;
+    setRunning(true);
+    setError("");
+    setPlaying(false);
+    try {
+      const response = await fetch("/api/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ architecture, request: trimmed }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || "运行失败");
+      }
+      const result = data as RunResult;
+      setCurrent(result);
+      setStepIndex(0);
+      setPlaying(true);
+      setHistory((prev) => {
+        const next = [result, ...prev.filter((item) => item.id !== result.id)].slice(0, 20);
+        window.localStorage.setItem(HISTORY_KEY, JSON.stringify(next));
+        return next;
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "运行失败");
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  function switchArchitecture(next: Architecture) {
+    setArchitecture(next);
+    if (current && current.architecture !== next) {
+      setCurrent(null);
+      setPlaying(false);
+      setStepIndex(0);
+    }
+  }
+
+  function restoreRun(run: RunResult) {
+    setArchitecture(run.architecture);
+    setQuery(run.request);
+    setCurrent(run);
+    setStepIndex(run.steps.length - 1);
+    setPlaying(false);
+    setError("");
+  }
+
+  return (
+    <div className="page">
+      <header className="hero">
+        <div>
+          <p className="kicker">Agentic Design Patterns · Chapter 2</p>
+          <h1>路由模式 Routing</h1>
+          <p className="lede">
+            交互演示 Antonio Gullì《Agentic Design Patterns》第 2 章的两种路由实现：LangChain 用提示词分类加
+            RunnableBranch；Google ADK 由 Coordinator 调用 transfer_to_agent，把请求交给 Booker 或 Info。
+          </p>
+        </div>
+        <div className="badges">
+          <div className={`badge ${mode === "live" ? "live" : "demo"}`}>
+            {mode === "live" ? "Live DeepSeek 模式" : "演示模式"}
+          </div>
+          <div className="badge meta">
+            {statusMeta ? `${statusMeta.model} · temperature=${statusMeta.temperature}` : "deepseek-chat · temperature=0"}
+          </div>
+        </div>
+      </header>
+
+      <div className="layout">
+        <aside className="panel console">
+          <h2>查询控制台</h2>
+          <div className="arch-switch">
+            <button
+              className={architecture === "langchain" ? "active" : ""}
+              onClick={() => switchArchitecture("langchain")}
+              type="button"
+            >
+              <strong>LangChain 路由</strong>
+              <span>Prompt 分类 + RunnableBranch</span>
+            </button>
+            <button
+              className={architecture === "adk" ? "active" : ""}
+              onClick={() => switchArchitecture("adk")}
+              type="button"
+            >
+              <strong>Google ADK 路由</strong>
+              <span>Coordinator 自动转交</span>
+            </button>
+          </div>
+
+          <label className="field-label" htmlFor="query">
+            输入中文或英文请求
+          </label>
+          <textarea
+            id="query"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                event.preventDefault();
+                void runQuery();
+              }
+            }}
+            placeholder="例如：Book me a flight to London."
+          />
+          <div className="actions">
+            <button className="primary" type="button" disabled={running} onClick={() => void runQuery()}>
+              {running ? "正在路由…" : "运行路由"}
+            </button>
+            <button className="ghost" type="button" onClick={() => setQuery("")}>
+              清空
+            </button>
+          </div>
+          <p className="hint">Ctrl / ⌘ + Enter 也可运行。Handler 与书中一样只做模拟，不会真的订票。</p>
+
+          <h2 style={{ marginTop: 18 }}>书中预设与中文示例</h2>
+          <div className="presets" style={{ marginTop: 10 }}>
+            {PRESET_QUERIES.map((preset) => (
+              <button
+                key={preset.id}
+                className="preset"
+                type="button"
+                title={preset.hint}
+                onClick={() => {
+                  setQuery(preset.text);
+                  void runQuery(preset.text);
+                }}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+        </aside>
+
+        <div className="maincol">
+          <section className="panel diagram">
+            <div className="section-head">
+              <h2>架构流程图 · {architectureLabel(diagramArchitecture)}</h2>
+              <div className="playbar">
+                <button type="button" onClick={() => setPlaying((value) => !value)} disabled={!current}>
+                  {playing ? "暂停" : "播放"}
+                </button>
+                <button
+                  type="button"
+                  disabled={!current || stepIndex <= 0}
+                  onClick={() => {
+                    setPlaying(false);
+                    setStepIndex((value) => Math.max(0, value - 1));
+                  }}
+                >
+                  上一步
+                </button>
+                <button
+                  type="button"
+                  disabled={!current || !current.steps.length || stepIndex >= current.steps.length - 1}
+                  onClick={() => {
+                    setPlaying(false);
+                    setStepIndex((value) => Math.min((current?.steps.length ?? 1) - 1, value + 1));
+                  }}
+                >
+                  下一步
+                </button>
+                <button
+                  type="button"
+                  disabled={!current}
+                  onClick={() => {
+                    setPlaying(false);
+                    setStepIndex(0);
+                  }}
+                >
+                  回到起点
+                </button>
+              </div>
+            </div>
+            <div className="flow">
+              {rows.map((row, rowIndex) => (
+                <div key={rowIndex}>
+                  {rowIndex > 0 ? <div className={`down ${visitedNodes.size ? "active" : ""}`}>↓</div> : null}
+                  <div className={`flow-row ${row.kind === "choice" ? "choice" : ""}`}>
+                    {row.nodes.map((node, nodeIndex) => (
+                      <div key={node.id} style={{ display: "contents" }}>
+                        {nodeIndex > 0 ? (
+                          row.kind === "choice" ? (
+                            <div className="choice-sep">或</div>
+                          ) : (
+                            <div className={`arrow ${currentNodes.has(node.id) || visitedNodes.has(node.id) ? "active" : ""}`}>→</div>
+                          )
+                        ) : null}
+                        <div
+                          className={[
+                            "node",
+                            node.tone ?? "",
+                            currentNodes.has(node.id) ? "active" : "",
+                            visitedNodes.has(node.id) ? "visited" : "",
+                          ].join(" ")}
+                        >
+                          <div className="role">{node.role}</div>
+                          <div className="name">{node.name}</div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+            {current ? (
+              <p className="hint">
+                当前步骤 {Math.min(stepIndex + 1, current.steps.length)} / {current.steps.length}
+                {activeStep ? ` · ${activeStep.actor} · ${activeStep.actionLabel}` : ""}
+              </p>
+            ) : (
+              <p className="empty">运行一条请求后，流程图会按真实轨迹点亮当前节点。</p>
+            )}
+          </section>
+
+          {error ? <div className="error">{error}</div> : null}
+
+          {current && playbackDone ? (
+            <section className="panel result">
+              <div className="section-head">
+                <h2>本次路由结果</h2>
+                <span className="chip">{current.mode === "live" ? "Live" : "Demo"} · {current.totalDurationMs} ms</span>
+              </div>
+              <div className="result-box">
+                <div>
+                  <strong>决策：</strong>
+                  {current.rawDecision ? `原始输出 “${current.rawDecision}” → ` : ""}
+                  {current.decision}
+                </div>
+                <div>
+                  <strong>触发处理：</strong>
+                  {current.handler}
+                </div>
+                <div>
+                  <strong>最终输出：</strong>
+                  {current.finalOutput}
+                </div>
+              </div>
+              {current.note ? <div className="note">{current.note}</div> : null}
+            </section>
+          ) : null}
+
+          <section className="panel trace">
+            <div className="section-head">
+              <h2>逐步轨迹时间线</h2>
+              <span className="meta-line">每一步显示执行者、动作类型、输入/输出与耗时</span>
+            </div>
+            {!current ? (
+              <p className="empty">轨迹会在运行后出现，可逐步回放。</p>
+            ) : (
+              <div className="timeline">
+                {current.steps.map((step, index) => (
+                  <article
+                    key={step.id}
+                    className={`step ${index === stepIndex ? "current" : ""} ${index <= stepIndex ? "seen" : ""}`}
+                  >
+                    <div className="step-top">
+                      <div>
+                        <span className="chip">#{step.index}</span>{" "}
+                        <strong>{step.actor}</strong> · {step.actionLabel}
+                      </div>
+                      <div className="meta-line">
+                        {step.actionType} · {step.durationMs} ms
+                      </div>
+                    </div>
+                    <div className="meta-line">输入</div>
+                    <pre>{step.input}</pre>
+                    <div className="meta-line">输出</div>
+                    <pre>{step.output}</pre>
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      </div>
+
+      <div className="bottom">
+        <details className="panel prompts" open>
+          <summary>查看底层系统提示词 / Agent 指令</summary>
+          {promptBlocks.map((block) => (
+            <div className="prompt-block" key={block.title}>
+              <h3>{block.title}</h3>
+              <pre>{block.body}</pre>
+            </div>
+          ))}
+        </details>
+
+        <section className="panel history">
+          <div className="section-head">
+            <h2>运行历史</h2>
+            <button
+              className="ghost"
+              type="button"
+              onClick={() => {
+                setHistory([]);
+                window.localStorage.removeItem(HISTORY_KEY);
+              }}
+            >
+              清空历史
+            </button>
+          </div>
+          {history.length === 0 ? (
+            <p className="empty">还没有运行记录。点一条历史即可回看当时的路由路径。</p>
+          ) : (
+            <div className="history-list">
+              {history.map((item) => (
+                <button
+                  key={item.id}
+                  className={`history-item ${current?.id === item.id ? "active" : ""}`}
+                  type="button"
+                  onClick={() => restoreRun(item)}
+                >
+                  <div className="q">{item.request}</div>
+                  <div className="s">
+                    {architectureLabel(item.architecture)} · {item.decision} · {item.handler} · {item.totalDurationMs} ms
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}
