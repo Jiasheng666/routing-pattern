@@ -1,5 +1,18 @@
 /** Exact Chapter 2 prompts and handler texts, adapted only for DeepSeek as in the uploaded examples. */
 
+export const LANGCHAIN_MULTI_TURN_ADDENDUM = `You are continuing a multi-turn conversation.
+Use the prior turns and the latest user message together.
+- If the latest message continues a flight or hotel booking already in progress, output 'booker'.
+- If the latest message asks a general information question, output 'info', even if earlier turns were bookings.
+- If the latest message is unclear in context, output 'unclear'.
+ONLY output one word: 'booker', 'info', or 'unclear'.`;
+
+export const ADK_MULTI_TURN_ADDENDUM =
+  "This is a multi-turn session. Review the conversation history and the currently active specialist agent.\n" +
+  "- If the latest user message continues the active specialist's task, transfer to that same agent.\n" +
+  "- If the latest user message belongs to the other specialist, call transfer_to_agent to switch.\n" +
+  "- Do not answer the user directly.";
+
 export const LANGCHAIN_ROUTER_SYSTEM = `Analyze the user's request and determine which specialist handler should process it.
      - If the request is related to booking flights or hotels, output 'booker'.
      - For all other general information questions, output 'info'.
@@ -64,4 +77,27 @@ export const PRESET_QUERIES: { id: string; label: string; text: string; hint: st
   { id: "zh-flight", label: "中文订票", text: "帮我订一张明天去伦敦的机票。", hint: "中文预订请求" },
   { id: "zh-info", label: "中文常识", text: "意大利的首都是哪里？", hint: "中文信息查询" },
   { id: "zh-unclear", label: "中文模糊", text: "那个……随便弄一下吧。", hint: "意图不清，适合观察 unclear / 协调失败" },
+];
+
+export const MULTI_TURN_OPENING = "帮我订一张下周去伦敦的机票";
+
+export const MULTI_TURN_FOLLOWUPS: { id: string; label: string; text: string; hint: string }[] = [
+  {
+    id: "stay-booker",
+    label: "续订 · 经济舱预算",
+    text: "经济舱，预算 6000 以内",
+    hint: "应继续留在 Booker / booker",
+  },
+  {
+    id: "switch-info",
+    label: "转问 · 大本钟开放",
+    text: "经济舱，预算 6000 以内，顺便帮我查下伦敦大本钟几点开放",
+    hint: "应从 Booker 切换到 Info",
+  },
+  {
+    id: "switch-time",
+    label: "转问 · 伦敦现在几点",
+    text: "顺便问下伦敦现在几点",
+    hint: "应从 Booker 切换到 Info",
+  },
 ];

@@ -1,16 +1,36 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ADK_BOOKER_DESCRIPTION,
   ADK_COORDINATOR_INSTRUCTION,
   ADK_INFO_DESCRIPTION,
+  ADK_MULTI_TURN_ADDENDUM,
   BOOKING_HANDLER_DOC_ADK,
   INFO_HANDLER_DOC_ADK,
+  LANGCHAIN_MULTI_TURN_ADDENDUM,
   LANGCHAIN_ROUTER_SYSTEM,
+  MULTI_TURN_FOLLOWUPS,
+  MULTI_TURN_OPENING,
   PRESET_QUERIES,
 } from "@/lib/prompts";
-import type { Architecture, RunResult, RuntimeMode, StatusResponse, TraceStep } from "@/lib/types";
+import type {
+  Architecture,
+  ConversationMode,
+  HistoryTurn,
+  RunResult,
+  RuntimeMode,
+  StatusResponse,
+  TraceStep,
+} from "@/lib/types";
+
+type ThreadTurn = {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  route?: string;
+  switched?: boolean;
+};
 
 const HISTORY_KEY = "routing-pattern-history-v1";
 const CUSTOM_KEY_STORAGE = "routing-pattern-custom-deepseek-key";
@@ -89,6 +109,8 @@ function architectureLabel(architecture: Architecture) {
 
 export function RoutingLab() {
   const [architecture, setArchitecture] = useState<Architecture>("langchain");
+  const [conversationMode, setConversationMode] = useState<ConversationMode>("single");
+  const [thread, setThread] = useState<ThreadTurn[]>([]);
   const [query, setQuery] = useState(PRESET_QUERIES[0].text);
   const [mode, setMode] = useState<RuntimeMode>("demo");
   const [statusMeta, setStatusMeta] = useState<StatusResponse | null>(null);
@@ -100,6 +122,9 @@ export function RoutingLab() {
   const [history, setHistory] = useState<RunResult[]>([]);
   const [stepIndex, setStepIndex] = useState(0);
   const [playing, setPlaying] = useState(false);
+  const runningRef = useRef(false);
+  const conversationModeRef = useRef<ConversationMode>("single");
+  conversationModeRef.current = conversationMode;
 
   useEffect(() => {
     setHistory(loadHistory());
@@ -174,6 +199,9 @@ export function RoutingLab() {
     if (architecture === "langchain") {
       return [
         { title: "Coordinator 路由系统提示词（书中原文）", body: LANGCHAIN_ROUTER_SYSTEM },
+        ...(conversationMode === "multi"
+          ? [{ title: "多轮路由补充说明", body: LANGCHAIN_MULTI_TURN_ADDENDUM }]
+          : []),
         {
           title: "三个模拟 Handler",
           body:
@@ -190,6 +218,9 @@ export function RoutingLab() {
     }
     return [
       { title: "Coordinator instruction（书中原文）", body: ADK_COORDINATOR_INSTRUCTION },
+      ...(conversationMode === "multi"
+        ? [{ title: "多轮会话补充说明", body: ADK_MULTI_TURN_ADDENDUM }]
+        : []),
       { title: "Booker description", body: ADK_BOOKER_DESCRIPTION },
       { title: "Info description", body: ADK_INFO_DESCRIPTION },
       { title: "booking_handler 工具说明", body: BOOKING_HANDLER_DOC_ADK },
@@ -200,11 +231,29 @@ export function RoutingLab() {
           "ADK 示例没有 unclear 子 Agent。Coordinator 的任务是分析请求并转交给 Booker 或 Info，然后由子 Agent 调用对应工具。模糊请求在这一架构里通常仍会被转交，而不会进入 LangChain 的 unclear_handler。",
       },
     ];
-  }, [architecture]);
+  }, [architecture, conversationMode]);
 
-  async function runQuery(text = query) {
+  function threadHistory(items: ThreadTurn[]): HistoryTurn[] {
+    return items.map((item) => ({
+      role: item.role,
+      text: item.text,
+      route: item.route,
+    }));
+  }
+
+  function clearSession() {
+    setThread([]);
+    setCurrent(null);
+    setPlaying(false);
+    setStepIndex(0);
+    setError("");
+    setQuery(conversationMode === "multi" ? MULTI_TURN_OPENING : "");
+  }
+
+  async function runQuery(text = query, historyOverride?: HistoryTurn[]) {
     const trimmed = text.trim();
-    if (!trimmed || running) return;
+    if (!trimmed || runningRef.current) return null;
+    runningRef.current = true;
     setRunning(true);
     setError("");
     setPlaying(false);
@@ -212,10 +261,16 @@ export function RoutingLab() {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       const trimmedKey = customKey.trim();
       if (trimmedKey) headers["X-DeepSeek-API-Key"] = trimmedKey;
+      const activeMode = conversationModeRef.current;
+      const history = activeMode === "multi" ? (historyOverride ?? threadHistory(thread)) : undefined;
       const response = await fetch("/api/run", {
         method: "POST",
         headers,
-        body: JSON.stringify({ architecture, request: trimmed }),
+        body: JSON.stringify({
+          architecture,
+          request: trimmed,
+          ...(activeMode === "multi" ? { mode: "multi", history } : {}),
+        }),
       });
       const data = await response.json();
       if (!response.ok) {
@@ -225,20 +280,74 @@ export function RoutingLab() {
       setCurrent(result);
       setStepIndex(0);
       setPlaying(true);
+      if (activeMode === "multi") {
+        setThread((prev) => {
+          const base = historyOverride
+            ? historyOverride.map((item, index) => ({
+                id: `hist-${index}-${item.role}`,
+                role: item.role,
+                text: item.text,
+                route: item.route,
+              }))
+            : prev;
+          return [
+            ...base,
+            { id: `${result.id}-user`, role: "user", text: trimmed },
+            {
+              id: `${result.id}-assistant`,
+              role: "assistant",
+              text: result.finalOutput,
+              route: result.decision,
+              switched: Boolean(result.routeSwitched),
+            },
+          ];
+        });
+      }
       setHistory((prev) => {
         const next = [result, ...prev.filter((item) => item.id !== result.id)].slice(0, 20);
         window.localStorage.setItem(HISTORY_KEY, JSON.stringify(next));
         return next;
       });
+      return result;
     } catch (err) {
       setError(err instanceof Error ? err.message : "运行失败");
+      return null;
     } finally {
+      runningRef.current = false;
       setRunning(false);
     }
   }
 
+  async function runMultiTurnScript(followUp: string) {
+    if (runningRef.current) return;
+    conversationModeRef.current = "multi";
+    setConversationMode("multi");
+    setThread([]);
+    setQuery(MULTI_TURN_OPENING);
+    const first = await runQuery(MULTI_TURN_OPENING, []);
+    if (!first) return;
+    const history: HistoryTurn[] = [
+      { role: "user", text: MULTI_TURN_OPENING },
+      { role: "assistant", text: first.finalOutput, route: first.decision, handler: first.handler },
+    ];
+    setQuery(followUp);
+    await runQuery(followUp, history);
+  }
+
+  function switchConversationMode(next: ConversationMode) {
+    conversationModeRef.current = next;
+    setConversationMode(next);
+    setThread([]);
+    setCurrent(null);
+    setPlaying(false);
+    setStepIndex(0);
+    setError("");
+    setQuery(next === "multi" ? MULTI_TURN_OPENING : PRESET_QUERIES[0].text);
+  }
+
   function switchArchitecture(next: Architecture) {
     setArchitecture(next);
+    setThread([]);
     if (current && current.architecture !== next) {
       setCurrent(null);
       setPlaying(false);
@@ -302,6 +411,22 @@ export function RoutingLab() {
       <div className="layout">
         <aside className="panel console">
           <h2>查询控制台</h2>
+          <div className="mode-switch">
+            <button
+              className={conversationMode === "single" ? "active" : ""}
+              type="button"
+              onClick={() => switchConversationMode("single")}
+            >
+              单轮模式（原书默认）
+            </button>
+            <button
+              className={conversationMode === "multi" ? "active" : ""}
+              type="button"
+              onClick={() => switchConversationMode("multi")}
+            >
+              多轮会话模式
+            </button>
+          </div>
           <div className="arch-switch">
             <button
               className={architecture === "langchain" ? "active" : ""}
@@ -346,6 +471,72 @@ export function RoutingLab() {
           </div>
           {error ? <div className="error">{error}</div> : null}
           <p className="hint">Ctrl / ⌘ + Enter 也可运行。Handler 与书中一样只做模拟，不会真的订票。</p>
+
+          {conversationMode === "multi" ? (
+            <div className="multi-panel">
+              <div className="section-head">
+                <h2>多轮会话</h2>
+                <button className="ghost" type="button" onClick={clearSession}>
+                  新建会话 / 清空对话
+                </button>
+              </div>
+              {thread.length === 0 ? (
+                <p className="empty">先发送开场订票请求，再点下面的跟进语句，观察路由是留下还是切换。</p>
+              ) : (
+                <div className="thread">
+                  {thread.map((turn, index) => {
+                    const priorAssistant = thread.slice(0, index).some((item) => item.role === "assistant");
+                    return (
+                      <div key={turn.id} className={`bubble ${turn.role}`}>
+                        <div className="bubble-meta">
+                          {turn.role === "user" ? "用户" : "路由结果"}
+                          {turn.route ? <span className="chip">{turn.route}</span> : null}
+                          {turn.role === "assistant" && turn.route ? (
+                            <span className={`chip ${turn.switched ? "switch" : "stay"}`}>
+                              {!priorAssistant ? "首轮" : turn.switched ? "切换路由" : "保持路由"}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div>{turn.text}</div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              <div className="presets" style={{ marginTop: 10 }}>
+                <button
+                  className="preset"
+                  type="button"
+                  disabled={running}
+                  onClick={() => {
+                    setQuery(MULTI_TURN_OPENING);
+                    void runQuery(MULTI_TURN_OPENING);
+                  }}
+                >
+                  开场 · 订伦敦机票
+                </button>
+                {MULTI_TURN_FOLLOWUPS.map((item) => (
+                  <button
+                    key={item.id}
+                    className="preset"
+                    type="button"
+                    title={item.hint}
+                    disabled={running}
+                    onClick={() => {
+                      if (thread.length === 0) {
+                        void runMultiTurnScript(item.text);
+                        return;
+                      }
+                      setQuery(item.text);
+                      void runQuery(item.text);
+                    }}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
 
           <h2 style={{ marginTop: 18 }}>书中预设与中文示例</h2>
           <div className="presets" style={{ marginTop: 10 }}>
@@ -467,6 +658,16 @@ export function RoutingLab() {
                   <strong>最终输出：</strong>
                   {current.finalOutput}
                 </div>
+                {current.conversationMode === "multi" ? (
+                  <div>
+                    <strong>多轮状态：</strong>
+                    {current.previousRoute
+                      ? current.routeSwitched
+                        ? `从 ${current.previousRoute} 切换到 ${current.decision}`
+                        : `继续停留在 ${current.decision}`
+                      : "会话首轮"}
+                  </div>
+                ) : null}
               </div>
               {current.note ? <div className="note">{current.note}</div> : null}
             </section>

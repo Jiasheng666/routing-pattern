@@ -144,12 +144,64 @@ h1 {
 
 .console { padding: 18px; }
 
+.mode-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin: 14px 0 10px;
+}
+
+.mode-switch button {
+  border: 1px solid var(--line);
+  background: #fff;
+  color: var(--ink);
+  border-radius: 12px;
+  cursor: pointer;
+  padding: 10px 8px;
+  font-weight: 700;
+}
+
+.mode-switch button.active {
+  border-color: var(--navy);
+  background: var(--navy-soft);
+  box-shadow: inset 0 0 0 1px var(--navy);
+}
+.mode-sub {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
 .arch-switch {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 8px;
   margin: 14px 0 16px;
 }
+
+.multi-panel { margin-top: 16px; }
+.thread { display: grid; gap: 8px; margin-top: 10px; }
+.bubble {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: #fff;
+}
+.bubble.user { background: #f7f3ea; }
+.bubble.assistant { background: #f4f8fb; }
+.bubble-meta {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+  color: var(--muted);
+  font-size: 13px;
+  margin-bottom: 4px;
+}
+.chip.stay { background: #e5f6ee; color: var(--live); }
+.chip.switch { background: #fff1dc; color: var(--demo); }
 
 .arch-switch button, .ghost, .primary, .preset, .history-item, .playbar button {
   border: 1px solid var(--line);

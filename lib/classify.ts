@@ -58,6 +58,51 @@ export function classifyDemo(request: string): RouteLabel {
   return "unclear";
 }
 
+const BOOKING_DETAIL_HINTS = [
+  "经济舱",
+  "商务舱",
+  "头等舱",
+  "预算",
+  "靠窗",
+  "过道",
+  "economy",
+  "business class",
+  "budget",
+  "window seat",
+];
+
+const INFO_FOLLOWUP_HINTS = [
+  "几点",
+  "开放",
+  "现在几点",
+  "顺便问",
+  "顺便查",
+  "查下",
+  "查一下",
+  "问下",
+  "what time",
+  "opening",
+  "open hours",
+];
+
+export function classifyDemoMulti(request: string, previousRoute?: string): RouteLabel {
+  const text = request.trim();
+  const lower = text.toLowerCase();
+  const previous = previousRoute?.trim().toLowerCase();
+  const infoFollowup = INFO_FOLLOWUP_HINTS.some((hint) => lower.includes(hint.toLowerCase()));
+  const bookingDetail = BOOKING_DETAIL_HINTS.some((hint) => lower.includes(hint.toLowerCase()));
+  const latest = classifyDemo(request);
+
+  if (infoFollowup) return "info";
+  if (previous === "booker" && (bookingDetail || latest === "booker") && latest !== "unclear") {
+    return "booker";
+  }
+  if (previous === "booker" && bookingDetail && !infoFollowup) return "booker";
+  if (latest !== "unclear") return latest;
+  if (previous === "booker" || previous === "info") return previous;
+  return latest;
+}
+
 export function normalizeDecision(raw: string): RouteLabel {
   const token = raw.trim().toLowerCase().replace(/[^a-z]/g, "");
   if (token === "booker" || token === "info" || token === "unclear") return token;

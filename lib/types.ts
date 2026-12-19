@@ -1,6 +1,19 @@
 export type Architecture = "langchain" | "adk";
 export type RuntimeMode = "live" | "demo";
 export type RouteLabel = "booker" | "info" | "unclear";
+export type ConversationMode = "single" | "multi";
+
+export type HistoryTurn = {
+  role: "user" | "assistant";
+  text: string;
+  route?: string;
+  handler?: string;
+};
+
+export type RoutingOptions = {
+  conversationMode?: ConversationMode;
+  history?: HistoryTurn[];
+};
 
 export type TraceStep = {
   id: string;
@@ -29,6 +42,9 @@ export type RunResult = {
   createdAt: string;
   note?: string;
   error?: string;
+  conversationMode?: ConversationMode;
+  previousRoute?: string;
+  routeSwitched?: boolean;
 };
 
 export type StatusResponse = {

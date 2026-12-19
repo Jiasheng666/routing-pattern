@@ -1,13 +1,21 @@
-import { classifyDemo, normalizeDecision } from "./classify";
+import { classifyDemo, classifyDemoMulti, normalizeDecision } from "./classify";
 import { chatCompletions, hasDeepSeekKey } from "./deepseek";
 import {
+  contextualRequest,
+  formatHistory,
+  historyToMessages,
+  previousRouteFromHistory,
+  routeSwitched,
+} from "./history";
+import {
+  LANGCHAIN_MULTI_TURN_ADDENDUM,
   LANGCHAIN_ROUTER_SYSTEM,
   langchainBookingHandler,
   langchainInfoHandler,
   langchainUnclearHandler,
 } from "./prompts";
 import { formatJson, makeStep, nowMs, pause } from "./trace";
-import type { RouteLabel, RunResult, RuntimeMode, TraceStep } from "./types";
+import type { HistoryTurn, RouteLabel, RoutingOptions, RunResult, RuntimeMode, TraceStep } from "./types";
 
 function handlerFor(decision: RouteLabel, request: string): { name: string; output: string } {
   if (decision === "booker") {
@@ -26,7 +34,181 @@ function branchNote(raw: string, decision: RouteLabel): string {
   return `默认分支：decision.strip() 为 '${stripped || "(empty)"}'，未精确匹配 booker / info，落入 unclear`;
 }
 
-export async function runLangChainRouting(request: string, apiKey?: string): Promise<RunResult> {
+async function runLangChainMulti(
+  request: string,
+  apiKey: string | undefined,
+  history: HistoryTurn[],
+): Promise<RunResult> {
+  const started = nowMs();
+  const mode: RuntimeMode = hasDeepSeekKey(apiKey) ? "live" : "demo";
+  const steps: TraceStep[] = [];
+  let index = 1;
+  const previousRoute = previousRouteFromHistory(history);
+  const system = `${LANGCHAIN_ROUTER_SYSTEM}\n\n${LANGCHAIN_MULTI_TURN_ADDENDUM}`;
+
+  const inputStarted = nowMs();
+  if (mode === "demo") await pause(40);
+  steps.push(
+    makeStep(index++, {
+      actor: "User",
+      actionType: "user_input",
+      actionLabel: "提交多轮用户请求",
+      input: request,
+      output: formatJson({ request, previousRoute: previousRoute ?? null, history }),
+      durationMs: nowMs() - inputStarted,
+      nodeIds: ["user"],
+      edgeIds: ["user-router"],
+    }),
+  );
+
+  const contextStarted = nowMs();
+  if (mode === "demo") await pause(40);
+  steps.push(
+    makeStep(index++, {
+      actor: "Coordinator Router",
+      actionType: "session_context",
+      actionLabel: "读取会话历史，准备上下文分类",
+      input: formatHistory(history),
+      output: formatJson({
+        previousRoute: previousRoute ?? null,
+        latestRequest: request,
+      }),
+      durationMs: nowMs() - contextStarted,
+      nodeIds: ["user", "router"],
+      edgeIds: ["user-router"],
+    }),
+  );
+
+  const classifyStarted = nowMs();
+  let rawDecision = "";
+  if (mode === "live") {
+    const completion = await chatCompletions({
+      messages: [
+        { role: "system", content: system },
+        ...historyToMessages(history),
+        { role: "user", content: request },
+      ],
+      maxTokens: 16,
+      apiKey,
+    });
+    rawDecision = completion.content;
+  } else {
+    await pause(180);
+    rawDecision = classifyDemoMulti(request, previousRoute);
+  }
+  const classifyMs = nowMs() - classifyStarted;
+  const decision = normalizeDecision(rawDecision);
+  const switched = routeSwitched(previousRoute, decision);
+
+  steps.push(
+    makeStep(index++, {
+      actor: "Coordinator Router",
+      actionType: "llm_classification",
+      actionLabel:
+        mode === "live"
+          ? "结合历史做 LLM 分类（deepseek-chat, temperature=0）"
+          : "结合历史做演示分类",
+      input: formatJson({
+        system,
+        history,
+        user: request,
+        previousRoute: previousRoute ?? null,
+      }),
+      output: formatJson({
+        raw: rawDecision,
+        stripped: rawDecision.trim(),
+        previousRoute: previousRoute ?? null,
+        routeSwitched: switched,
+        continuity: previousRoute ? (switched ? "switched" : "stayed") : "first_turn",
+      }),
+      durationMs: classifyMs,
+      nodeIds: ["router", "decision"],
+      edgeIds: ["user-router", "router-decision"],
+    }),
+  );
+
+  const branchStarted = nowMs();
+  if (mode === "demo") await pause(50);
+  steps.push(
+    makeStep(index++, {
+      actor: "RunnableBranch",
+      actionType: "branch_match",
+      actionLabel: switched ? "路由已切换，匹配新分支" : "按上下文 decision 匹配分支",
+      input: formatJson({ decision: rawDecision, previousRoute: previousRoute ?? null }),
+      output: formatJson({
+        matchedBranch: decision,
+        routeSwitched: switched,
+        rule: branchNote(rawDecision, decision),
+      }),
+      durationMs: nowMs() - branchStarted,
+      nodeIds: ["decision", "branch", decision],
+      edgeIds: ["router-decision", "decision-branch", `branch-${decision}`],
+    }),
+  );
+
+  const handlerStarted = nowMs();
+  if (mode === "demo") await pause(70);
+  const handled = handlerFor(decision, request);
+  const contextualOutput = `${handled.output} Context used: ${history.length} prior turn(s).`;
+  steps.push(
+    makeStep(index++, {
+      actor: handled.name,
+      actionType: "handler_call",
+      actionLabel: `触发 ${handled.name}（带会话上下文）`,
+      input: formatJson({ request: contextualRequest(request, history), history }),
+      output: contextualOutput,
+      durationMs: nowMs() - handlerStarted,
+      nodeIds: [decision, "handler"],
+      edgeIds: [`branch-${decision}`, `${decision}-handler`],
+    }),
+  );
+
+  const finalStarted = nowMs();
+  if (mode === "demo") await pause(30);
+  steps.push(
+    makeStep(index++, {
+      actor: "Coordinator",
+      actionType: "final_response",
+      actionLabel: "返回本轮最终输出",
+      input: handled.output,
+      output: handled.output,
+      durationMs: nowMs() - finalStarted,
+      nodeIds: ["handler", "final"],
+      edgeIds: ["handler-final"],
+    }),
+  );
+
+  return {
+    id: crypto.randomUUID(),
+    architecture: "langchain",
+    mode,
+    request,
+    decision,
+    rawDecision,
+    handler: handled.name,
+    finalOutput: handled.output,
+    steps,
+    totalDurationMs: nowMs() - started,
+    createdAt: new Date().toISOString(),
+    conversationMode: "multi",
+    previousRoute,
+    routeSwitched: switched,
+    note: previousRoute
+      ? switched
+        ? `本轮从 ${previousRoute} 切换到 ${decision}。`
+        : `本轮继续停留在 ${decision}。`
+      : "多轮会话的第一轮。",
+  };
+}
+
+export async function runLangChainRouting(
+  request: string,
+  apiKey?: string,
+  options?: RoutingOptions,
+): Promise<RunResult> {
+  if (options?.conversationMode === "multi") {
+    return runLangChainMulti(request, apiKey, options.history ?? []);
+  }
   const started = nowMs();
   const mode: RuntimeMode = hasDeepSeekKey(apiKey) ? "live" : "demo";
   const steps: TraceStep[] = [];
